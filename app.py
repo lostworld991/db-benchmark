@@ -101,7 +101,10 @@ async def do_full():
         await loop.run_in_executor(executor, write_batch_sync, ldb, batch)
 
     elapsed = time() - t0
+    import resource
+    ram_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     out.append(f"Full: {docs} docs -> {count} links in {elapsed:.1f}s ({docs/elapsed:.0f}/s)")
+    out.append(f"Peak RAM: {ram_mb:.1f} MB")
 
     ldb.close()
     collect()
