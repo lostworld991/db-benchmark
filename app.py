@@ -5,10 +5,12 @@ from flask import Flask
 from pymongo import AsyncMongoClient
 from plyvel import DB as LevelDB
 from gc import collect
+from concurrent.futures import ThreadPoolExecutor
 import shutil
 
 app = Flask(__name__)
 DB_URL = os.environ.get("DATABASE_URL", "")
+executor = ThreadPoolExecutor(max_workers=2)
 
 @app.route("/")
 def index():
@@ -54,6 +56,11 @@ async def do_quick():
     await conn.close()
     return "\n".join(out)
 
+def write_batch_sync(ldb, pairs):
+    with ldb.write_batch() as wb:
+        for k, v in pairs:
+            wb.put(k.encode(), v.encode())
+
 async def do_full():
     conn = AsyncMongoClient(DB_URL)
     db = conn.bypass
@@ -62,13 +69,17 @@ async def do_full():
     out = [f"Ping: {(time()-t0)*1000:.0f}ms"]
     total = await db.links.estimated_document_count()
     out.append(f"Total: {total}")
-    
+
     shutil.rmtree("/tmp/test_ldb", ignore_errors=True)
-    ldb = LevelDB("/tmp/test_ldb", create_if_missing=True)
+    ldb = LevelDB("/tmp/test_ldb", create_if_missing=True, write_buffer_size=64*1024*1024, block_size=64*1024)
+
+    loop = asyncio.get_event_loop()
     t0 = time()
     batch = []
     count = 0
     docs = 0
+    write_task = None
+
     async for document in db.links.find({}):
         document.pop("_id", None)
         docs += 1
@@ -78,19 +89,21 @@ async def do_full():
             if "filepress" not in k and "400" not in v:
                 batch.append((k, v))
                 count += 1
-                if len(batch) >= 10000:
-                    with ldb.write_batch() as wb:
-                        for bk, bv in batch:
-                            wb.put(bk.encode(), bv.encode())
-                    batch.clear()
+                if len(batch) >= 50000:
+                    if write_task:
+                        await write_task
+                    write_task = loop.run_in_executor(executor, write_batch_sync, ldb, batch)
+                    batch = []
+
+    if write_task:
+        await write_task
     if batch:
-        with ldb.write_batch() as wb:
-            for bk, bv in batch:
-                wb.put(bk.encode(), bv.encode())
+        await loop.run_in_executor(executor, write_batch_sync, ldb, batch)
+
     elapsed = time() - t0
-    out.append(f"Full: {docs} docs → {count} links in {elapsed:.1f}s ({docs/elapsed:.0f}/s)")
+    out.append(f"Full: {docs} docs -> {count} links in {elapsed:.1f}s ({docs/elapsed:.0f}/s)")
+
     ldb.close()
-    del batch
     collect()
     shutil.rmtree("/tmp/test_ldb", ignore_errors=True)
     await conn.close()
