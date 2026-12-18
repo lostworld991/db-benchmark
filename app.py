@@ -5,80 +5,94 @@ from flask import Flask
 from pymongo import AsyncMongoClient
 from plyvel import DB as LevelDB
 from gc import collect
+import shutil
 
 app = Flask(__name__)
 DB_URL = os.environ.get("DATABASE_URL", "")
 
 @app.route("/")
 def index():
-    return "<h2>DB Benchmark</h2><p>GET /bench to run MongoDB → LevelDB speed test</p>"
+    return "<h2>DB Benchmark</h2><a href='/ping'>Ping</a> | <a href='/quick'>Quick 50k</a> | <a href='/full'>Full Load</a>"
 
-@app.route("/bench")
-def bench():
-    result = asyncio.run(run_benchmark())
-    return f"<pre>{result}</pre>"
+@app.route("/ping")
+def ping():
+    return f"<pre>{asyncio.run(do_ping())}</pre>"
 
-async def run_benchmark():
-    out = []
+@app.route("/quick")
+def quick():
+    return f"<pre>{asyncio.run(do_quick())}</pre>"
+
+@app.route("/full")
+def full():
+    return f"<pre>{asyncio.run(do_full())}</pre>"
+
+async def do_ping():
+    conn = AsyncMongoClient(DB_URL)
+    t0 = time()
+    await conn.bypass.command("ping")
+    ping_ms = (time() - t0) * 1000
+    total = await conn.bypass.links.estimated_document_count()
+    users = await conn.bypass.users.estimated_document_count()
+    await conn.close()
+    return f"MongoDB ping: {ping_ms:.0f}ms\nLinks: {total}\nUsers: {users}"
+
+async def do_quick():
     conn = AsyncMongoClient(DB_URL)
     db = conn.bypass
-
-    # Ping
     t0 = time()
     await db.command("ping")
-    out.append(f"MongoDB ping: {(time()-t0)*1000:.0f}ms")
-
-    # Count
+    out = [f"Ping: {(time()-t0)*1000:.0f}ms"]
     total = await db.links.estimated_document_count()
-    out.append(f"Total docs: {total}")
-
-    # Read speed test — 50k docs
+    out.append(f"Total: {total}")
     t0 = time()
-    count = 0
+    c = 0
     async for _ in db.links.find({}).limit(50000):
-        count += 1
-    elapsed = time() - t0
-    rate = count / elapsed
-    out.append(f"Read 50k docs: {elapsed:.1f}s = {rate:.0f} docs/s")
-    out.append(f"Full {total} estimate: {total/rate:.0f}s")
+        c += 1
+    e = time() - t0
+    out.append(f"50k docs: {e:.1f}s = {c/e:.0f}/s")
+    out.append(f"822k estimate: {total/(c/e):.0f}s")
+    await conn.close()
+    return "\n".join(out)
 
-    # Full load into LevelDB
-    ldb = LevelDB("/tmp/test_leveldb", create_if_missing=True)
+async def do_full():
+    conn = AsyncMongoClient(DB_URL)
+    db = conn.bypass
     t0 = time()
-    batch_data = []
-    links = 0
+    await db.command("ping")
+    out = [f"Ping: {(time()-t0)*1000:.0f}ms"]
+    total = await db.links.estimated_document_count()
+    out.append(f"Total: {total}")
+    
+    shutil.rmtree("/tmp/test_ldb", ignore_errors=True)
+    ldb = LevelDB("/tmp/test_ldb", create_if_missing=True)
+    t0 = time()
+    batch = []
+    count = 0
     docs = 0
     async for document in db.links.find({}):
         document.pop("_id", None)
         docs += 1
         for k, v in document.items():
-            if not k or not v:
-                continue
-            if not isinstance(k, str) or not isinstance(v, str):
-                continue
+            if not k or not v: continue
+            if not isinstance(k, str) or not isinstance(v, str): continue
             if "filepress" not in k and "400" not in v:
-                batch_data.append((k, v))
-                links += 1
-                if len(batch_data) >= 10000:
+                batch.append((k, v))
+                count += 1
+                if len(batch) >= 10000:
                     with ldb.write_batch() as wb:
-                        for bk, bv in batch_data:
+                        for bk, bv in batch:
                             wb.put(bk.encode(), bv.encode())
-                    batch_data.clear()
-    if batch_data:
+                    batch.clear()
+    if batch:
         with ldb.write_batch() as wb:
-            for bk, bv in batch_data:
+            for bk, bv in batch:
                 wb.put(bk.encode(), bv.encode())
     elapsed = time() - t0
-    out.append(f"\nFull load: {docs} docs → {links} links in {elapsed:.1f}s ({docs/elapsed:.0f} docs/s)")
-    
+    out.append(f"Full: {docs} docs → {count} links in {elapsed:.1f}s ({docs/elapsed:.0f}/s)")
     ldb.close()
-    del batch_data
+    del batch
     collect()
-
-    # Cleanup
-    import shutil
-    shutil.rmtree("/tmp/test_leveldb", ignore_errors=True)
-
+    shutil.rmtree("/tmp/test_ldb", ignore_errors=True)
     await conn.close()
     return "\n".join(out)
 

@@ -4,4 +4,4 @@ RUN apt-get update && apt-get install -y --no-install-recommends libleveldb-dev 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py .
-CMD gunicorn -b :${PORT:-5000} app:app
+CMD gunicorn -b :${PORT:-5000} --timeout 300 app:app
